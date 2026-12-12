@@ -5,7 +5,6 @@ export def main [context: record = {}] {
         # deb 基础镜像 + apt 安装 nginx：单 listener 混跑 h1 与 h2c（nginx 按协议
         # 分流，不互斥），前端形态对齐 netbird 官方 nginx.tmpl.conf 的单 nginx 方案。
         from: $'($context.image):deb'
-        user: master
         workdir: /data
         tag: netbird-server
     }
@@ -14,9 +13,9 @@ export def main [context: record = {}] {
         pkg install [ca-certificates nginx]
         hub install [netbird-server] -c $ctx.cache?
         # dashboard SPA（Next.js 静态导出）落到 /srv/dashboard，nginx 直接服务。
-        # 镜像以 root 运行（deb 基础镜像只建 master 用户，不设容器用户；除非定义里显式
-        # b conf user），所以 entrypoint 运行期直接改写这些资产，不需要 chown。
-        # 若将来给本镜像加 b conf user master，需同时把 /srv/dashboard chown 过去。
+        # 镜像以 root 运行（deb 基础镜像只建 master 用户，不设容器用户；bx 的 context
+        # 记录里也没有 user 字段可读），所以 entrypoint 运行期直接改写这些资产，
+        # 不需要 chown。若将来真的改成非 root 运行，需同时把 /srv/dashboard chown 过去。
         hub install [netbird-dashboard] -t /srv/dashboard
 
         # GeoLite2 预置：首次启动 netbird 会同步下载 GeoLite2（33MB mmdb + 50MB CSV），
@@ -45,12 +44,13 @@ export def main [context: record = {}] {
             tar zxf ($stage | path join city.tar.gz) -C ($stage | path join city)
             cp ($stage | path join city $top GeoLite2-City.mmdb) $'opt/geo/GeoLite2-City_($date).mmdb'
 
-            unzip -q ($stage | path join csv.zip) -d ($stage | path join csv)
-            let csvdir = (ls ($stage | path join csv) | where type == dir | get name | first)
+            # zip 里 388MB 的 CSV（IPv4/IPv6 blocks 370MB + 8 个语言包），只要 en 的 locations：
+            # 解压整包等于白烧 380MB 临时盘，-j 把命中文件直接摊平到 csv/
+            unzip -j -q ($stage | path join csv.zip) '*/GeoLite2-City-Locations-en.csv' -d ($stage | path join csv)
             let db = $'opt/geo/geonames_($date).db'
             sqlite3 $db 'CREATE TABLE geonames (geoname_id integer, locale_code text, continent_code text, continent_name text, country_iso_code text, country_name text, subdivision_1_iso_code text, subdivision_1_name text, subdivision_2_iso_code text, subdivision_2_name text, city_name text, metro_code text, time_zone text, is_in_european_union text);'
             # 导入 CSV：跳过 header，14 列
-            sqlite3 -csv $db $'.import --skip 1 ($csvdir | path join GeoLite2-City-Locations-en.csv) geonames'
+            sqlite3 -csv $db $'.import --skip 1 ($stage | path join csv GeoLite2-City-Locations-en.csv) geonames'
             sqlite3 $db 'CREATE INDEX idx_geonames_country_iso_code ON geonames(country_iso_code); CREATE INDEX idx_geonames_geoname_id ON geonames(geoname_id);'
 
             trace o -p geolite (ls opt/geo | get name)
@@ -87,6 +87,14 @@ export def main [context: record = {}] {
             # 否则 js/css 按 default_type text/plain 下发，浏览器拒绝执行脚本
             include /etc/nginx/mime.types;
             default_type application/octet-stream;
+            server_tokens off;
+            # dashboard 的 JS chunks 有 6.1MB，明文下发浪费：实测单 chunk 32120 B → gzip 后 10899 B
+            gzip on;
+            gzip_vary on;
+            gzip_comp_level 6;
+            gzip_min_length 1024;
+            gzip_proxied any;
+            gzip_types application/javascript application/json application/wasm text/css text/plain image/svg+xml application/xml;
             # Next.js 静态导出：每个路由是 <route>.html；try_files $uri $uri.html
             # =404 等价物。query string 不参与 try_files 匹配，尾斜杠由
             # $uri.html 兜住（/invite/?token=... → /invite.html）
@@ -111,39 +119,20 @@ export def main [context: record = {}] {
                 proxy_set_header   X-Forwarded-Host $host;
                 grpc_set_header    X-Forwarded-For $proxy_add_x_forwarded_for;
 
-                # Management grpc
-                location /management.ManagementService/ {
+                # Management + Signal gRPC（h2c 上游）：两条前缀机制相同，合成一条正则
+                location ~ ^/(management\.ManagementService|signalexchange\.SignalExchange)/ {
                     grpc_pass grpc://127.0.0.1:8080;
                     grpc_read_timeout 1d;
                     grpc_send_timeout 1d;
                     grpc_socket_keepalive on;
                 }
-                # Signal grpc
-                location /signalexchange.SignalExchange/ {
-                    grpc_pass grpc://127.0.0.1:8080;
-                    grpc_read_timeout 1d;
-                    grpc_send_timeout 1d;
-                    grpc_socket_keepalive on;
-                }
-                # Management api（/api 由 netbird 自带，/oauth2 是 embedded Dex）
-                location /api/ {
+                # Management API（/api 由 netbird 自带）与 embedded Dex（/oauth2）
+                location ~ ^/(api|oauth2)/ {
                     proxy_pass http://127.0.0.1:8080;
                     proxy_set_header Host $host;
                 }
-                location /oauth2/ {
-                    proxy_pass http://127.0.0.1:8080;
-                    proxy_set_header Host $host;
-                }
-                # Relay（WebSocket 升级）
-                location /relay {
-                    proxy_pass http://127.0.0.1:8080;
-                    proxy_http_version 1.1;
-                    proxy_set_header Upgrade $http_upgrade;
-                    proxy_set_header Connection $connection_upgrade;
-                    proxy_set_header Host $host;
-                }
-                # Management/Signal wsproxy（WebSocket 升级）
-                location /ws-proxy/ {
+                # Relay 与 management/signal wsproxy：同为 WebSocket 升级
+                location ~ ^/(relay|ws-proxy) {
                     proxy_pass http://127.0.0.1:8080;
                     proxy_http_version 1.1;
                     proxy_set_header Upgrade $http_upgrade;
@@ -151,8 +140,8 @@ export def main [context: record = {}] {
                     proxy_set_header Host $host;
                 }
                 # dashboard SPA：静态导出 + 路由改写。
-                # 根路径与尾斜杠路径：index 指到 index.html；/invite/ 命中目录时
-                # 由 index 指令回退到 /invite/index.html（静态导出有 <route>/index.html）
+                # 每条路由是一个 <route>.html（同名目录里只有 RSC 的 .txt，没有 index.html），
+                # 所以靠 $uri.html 命中；目录形式的请求（/activity/）由 index 指令兜底
                 index index.html;
                 location / {
                     try_files $uri $uri.html $uri/index.html =404;
@@ -346,10 +335,10 @@ export def main [context: record = {}] {
                     do $subst (open --raw $tmpl) | save -f ($dash | path join OidcTrustedDomains.js)
                 }
 
-                # 运行期配置的 JS chunk 按内容定位（文件名带 hash，随 dashboard 版本变）
-                let chunks = ls $'($dash)/_next/static/chunks/*.js'
-                | where {|f| (open --raw $f.name) | str contains '$AUTH_SUPPORTED_SCOPES' }
-                | get name
+                # 命中文件按内容找（chunk 名带 hash，随版本变）；grep -R 与上游 configure.sh
+                # 的 grep -R -l 同语义，一个进程扫全树——chunk 挪进子目录也不会漏
+                let chunks = (grep -R -l AUTH_SUPPORTED_SCOPES $dash | complete | get stdout | lines
+                    | where {|l| $l | is-not-empty })
                 if ($chunks | is-empty) {
                     print "dashboard runtime config: 未找到占位符 chunk（已注入过，或 dashboard 占位符布局变了）"
                 } else {
