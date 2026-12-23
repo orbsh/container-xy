@@ -210,6 +210,7 @@ export def main [context: record = {}] {
             # NB_DASHBOARD_URL     -> dashboard public URL; defaults to server URL
             # NB_DISABLE_METRICS   -> "true" disables anonymous metrics (default true)
             # NB_DISABLE_GEOLITE   -> "true" disables geolite updates (default false)
+            # NB_ANNOUNCEMENT      -> permanent dashboard header banner text (empty = off)
             # ------------------------------------------------------------------
 
             def build-config [server_url: string, data: string] {
@@ -288,6 +289,9 @@ export def main [context: record = {}] {
             # 只替换下表列出的变量名——chunk 里还有 $D/$H/$W 这类压缩变量，不能碰。
             let dash = '/srv/dashboard'
             if ($dash | path exists) {
+                # 占位符坐在 chunk 的 JS 字符串字面量里（announcement:"..."），
+                # 引号/反斜杠/换行必须按 JSON 字符串转义，否则整个 chunk 语法坏掉
+                let announcement = ($env.NB_ANNOUNCEMENT? | default "" | to json | str substring 1..-2)
                 let vars = {
                     NETBIRD_MGMT_API_ENDPOINT: $server_url
                     NETBIRD_MGMT_GRPC_API_ENDPOINT: $server_url
@@ -323,7 +327,7 @@ export def main [context: record = {}] {
                     # 空串 = 不显示横幅；漏填时占位符原样进 SPA，头部会显示字面量
                     # "$NETBIRD_ANNOUNCEMENT" 且无处关闭。键集以 dashboard 镜像的
                     # docker/init_react_envs.sh 里 ENV_STR 为准（每次 bump 对一遍）
-                    NETBIRD_ANNOUNCEMENT: ""
+                    NETBIRD_ANNOUNCEMENT: $announcement
                     NETBIRD_HUBSPOT_PORTAL_ID: ""
                     NETBIRD_HUBSPOT_SIGNUP_FORM_ID: ""
                     NETBIRD_HUBSPOT_ONBOARDING_FORM_ID: ""
