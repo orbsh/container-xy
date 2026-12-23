@@ -316,7 +316,14 @@ export def main [context: record = {}] {
                     NETBIRD_HOTJAR_TRACK_ID: ""
                     NETBIRD_GOOGLE_ANALYTICS_ID: ""
                     NETBIRD_GOOGLE_TAG_MANAGER_ID: ""
+                    NETBIRD_MATOMO_URL: ""
+                    NETBIRD_MATOMO_SITE_ID: ""
                     NETBIRD_ANALYTICS_EXCLUDED_EMAILS: ""
+                    NETBIRD_ASSISTANT_API_ENDPOINT: ""
+                    # 空串 = 不显示横幅；漏填时占位符原样进 SPA，头部会显示字面量
+                    # "$NETBIRD_ANNOUNCEMENT" 且无处关闭。键集以 dashboard 镜像的
+                    # docker/init_react_envs.sh 里 ENV_STR 为准（每次 bump 对一遍）
+                    NETBIRD_ANNOUNCEMENT: ""
                     NETBIRD_HUBSPOT_PORTAL_ID: ""
                     NETBIRD_HUBSPOT_SIGNUP_FORM_ID: ""
                     NETBIRD_HUBSPOT_ONBOARDING_FORM_ID: ""
@@ -363,9 +370,6 @@ export def main [context: record = {}] {
             | save entrypoint/netbird-server.nu
         }
 
-        b conf env {
-            NETBIRD_DISABLE_ANNOUNCEMENTS: 'true'
-        }
         b conf workdir $ctx.workdir
         b conf cmd ['srv']
     }
